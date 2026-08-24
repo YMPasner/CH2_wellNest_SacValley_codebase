@@ -56,7 +56,7 @@ def save_figure_agu(
     *,
     width_in=None,                # set final width here
     height_in=None,               # optional; if None keeps current aspect
-    formats=("pdf", "tif"),       # pdf for vector; tif for raster fallback/production
+    formats=("png", "pdf"),       # default: png for quick viewing, pdf for vector/print
     dpi_raster=600,
     transparent=False,
     tight=True
@@ -81,6 +81,18 @@ def save_figure_agu(
         else:
             # pdf/eps/svg ignore dpi for vector elements, but keep it anyway for embedded rasters
             fig.savefig(out, transparent=transparent, **save_kwargs)
+
+def save_fig_png_pdf(fig, out_basepath, extra_fmt=None, **kwargs):
+    """
+    Save a figure as both PNG and PDF via save_figure_agu. If extra_fmt is
+    given (e.g. a caller-supplied fig_fmt) and isn't already png/pdf, it's
+    saved as well, so existing callers that requested a specific format
+    still get it in addition to the new png+pdf default.
+    """
+    formats = ['png', 'pdf']
+    if extra_fmt and extra_fmt.lower() not in formats:
+        formats.append(extra_fmt.lower())
+    save_figure_agu(fig, out_basepath, formats=tuple(formats), **kwargs)
 
 def make_city_gdf(projection):
     # Define city names and (longitude, latitude) coordinates
@@ -124,7 +136,54 @@ def safe_mk_test(ts, label=None):
     except Exception as e:
         print(f"[{label}] MK test failed:", e)
         return None
-    
+
+# Fixed (not colormap-sampled) blue/red anchors: every entry stays clearly
+# visible against white, unlike sampling a diverging colormap near its
+# washed-out center band.
+WELL_NEST_BLUES = ['#08306b', '#2171b5', '#6baed6']
+WELL_NEST_REDS = ['#cb181d', '#a50f15', '#67000d']
+
+def get_well_nest_line_style(n):
+    """
+    Colors run shallow (blue) -> deep (red); linestyles cycle as a second,
+    redundant encoding so individual screens stay distinguishable in greyscale.
+    """
+    n_blue = (n + 1) // 2
+    n_red = n // 2
+    colors = ([WELL_NEST_BLUES[i % len(WELL_NEST_BLUES)] for i in range(n_blue)] +
+              [WELL_NEST_REDS[i % len(WELL_NEST_REDS)] for i in range(n_red)])
+    linestyle_cycle = ['-', '--', ':', '-.', (0, (3, 1, 1, 1)), (0, (3, 5, 1, 5))]
+    styles = [linestyle_cycle[i % len(linestyle_cycle)] for i in range(n)]
+    return colors, styles
+
+BOXPLOT_HATCH_CYCLE = ['', '//', 'xx', '..', '\\\\']
+
+def style_boxplot_hue_patches(ax, model_palette, hatch_dict):
+    """
+    Give each hue's box patches a distinct hatch (in addition to color) so
+    grouped boxplots stay distinguishable in greyscale/colorblind viewing.
+    Matches by facecolor, since seaborn's box-patch draw order isn't reliably
+    predictable (it's hue-major/category-minor using first-appearance hue
+    order, not alphabetical, and blocks vary in size when a category is
+    missing a hue). This requires the boxplot call to use saturation=1, since
+    seaborn's default saturation=0.75 desaturates fills relative to the
+    palette passed in, which otherwise breaks the match.
+    """
+    color_to_model = {tuple(np.round(rgb, 3)): model for model, rgb in model_palette.items()}
+    for patch in ax.patches:
+        if type(patch).__name__ != 'PathPatch':
+            continue
+        rgb = tuple(np.round(patch.get_facecolor()[:3], 3))
+        model = color_to_model.get(rgb)
+        if model is not None:
+            patch.set_hatch(hatch_dict[model])
+
+def plot_well_nest_lines(df, ax):
+    """Plot each column of df with a colorblind/greyscale-safe blue->red color + linestyle."""
+    colors, styles = get_well_nest_line_style(len(df.columns))
+    for col, color, style in zip(df.columns, colors, styles):
+        ax.plot(df.index, df[col], color=color, linestyle=style, label=col)
+
 class ClassyNests:
     def __init__(self, data_path='Obs_WellNest_Data'):
         self.data_path = data_path
@@ -305,14 +364,10 @@ class ClassyNests:
         else:
             show_save_bool = False  # don't show or save the plot if axes were passed in
 
-        # Define a custom list of five unique colors
-        # sameple 6 colors from the blueorange color map
-        custom_colors = ['#003a6d', '#33b1ff','#fa4d56', '#750e13',  'purple', 'k']
-
         # Plot head
         head_m = self.head_m_AMSL_df[stations_in_nest]
         head_m = head_m.rename(columns=self.label_dict)
-        head_m.plot(ax=axes[0], legend=True, color=custom_colors)
+        plot_well_nest_lines(head_m, axes[0])
         axes[0].set_title('Observed Head')
         axes[0].set_ylabel('Head (m AMSL)')
         if fancy_legend_bool:
@@ -335,7 +390,7 @@ class ClassyNests:
         # Plot VG
         vg_plot_df = vg_df[VG_cols]
         vg_plot_df.columns = VG_labels
-        vg_plot_df.plot(ax=axes[1], legend=True, color=custom_colors)
+        plot_well_nest_lines(vg_plot_df, axes[1])
         axes[1].set_title('Observed Vertical Gradient')
         axes[1].set_ylabel('VG')
         axes[1].legend(title='VG Depth Range (Screen Midpoints)', fontsize=10)
@@ -366,14 +421,13 @@ class ClassyNests:
             axes[0].text(0, 1.08, '(a)', transform=axes[0].transAxes, fontsize=12, va='top')
             axes[1].text(0, 1.08, '(b)', transform=axes[1].transAxes, fontsize=12, va='top')
 
-        # turn off the x aixs label
-        axes[1].set_xlabel('Date')
-
         if show_save_bool:  # No axes were passed in, so we created them and should now show or save the plot
+            axes[1].set_xlabel('Date')
+
             plt.tight_layout()  # Adjust layout
 
             if save_path is not None:
-                plt.savefig(os.path.join(save_path, f'{well_nest_name}.{fig_fmt}'))
+                save_fig_png_pdf(plt.gcf(), os.path.join(save_path, well_nest_name), extra_fmt=fig_fmt)
 
             plt.show()
             
@@ -442,7 +496,7 @@ class ClassyNests:
             plt.tight_layout() # Adjust layout
 
             if save_path is not None:
-                plt.savefig(os.path.join(save_path, f'{well_nest_name}_obs_VG.png'))
+                save_fig_png_pdf(plt.gcf(), os.path.join(save_path, f'{well_nest_name}_obs_VG'))
 
             plt.show()
 
@@ -494,7 +548,7 @@ class ClassyNests:
             plt.tight_layout() # Adjust layout
 
             if save_path is not None:
-                plt.savefig(os.path.join(save_path, f'{well_nest_name}_obs_head.png'))
+                save_fig_png_pdf(plt.gcf(), os.path.join(save_path, f'{well_nest_name}_obs_head'))
 
             plt.show()
 
@@ -577,7 +631,7 @@ class ClassyNests:
 
         plt.title(f'{well_nest_name} Location')
         if save_path:
-            plt.savefig(os.path.join(save_path, f'{well_nest_name}_location.png'))
+            save_fig_png_pdf(plt.gcf(), os.path.join(save_path, f'{well_nest_name}_location'))
         plt.show()
 
 class ClassyCVHM2:
@@ -1312,20 +1366,19 @@ class ClassyCVHM2:
                 print(f'Dropped {col} from VG for plotting')
 
         # print(VG.columns)
-        custom_colors = ['#003a6d', '#33b1ff','#fa4d56', '#750e13',  'purple', 'k']
         if axes is None:
             # Create figure with two subplots
             fig, axes = plt.subplots(1, 2, figsize=(18, 6))
             fig.suptitle(f'{well_nest_name} - CVHM2 Simulated Data', fontsize=16)
 
         # Plot head
-        head_m.plot(ax=axes[0], legend=True, color=custom_colors)
+        plot_well_nest_lines(head_m, axes[0])
         axes[0].set_title('CVHM2 Simulated Head')
         axes[0].set_ylabel('Simulated Head (m AMSL)')
         axes[0].legend(title='Layer Number & Midpoint', fontsize=10)
 
         # Plot VG
-        VG.plot(ax=axes[1], legend=True, color=custom_colors)
+        plot_well_nest_lines(VG, axes[1])
         axes[1].set_title('CVHM2 Simulated Vertical Gradient')
         axes[1].set_ylabel('Simulated VG')
         axes[1].legend(title='VG Depth Range (Layer Numbers & Midpoints)', fontsize=10)
@@ -1342,7 +1395,7 @@ class ClassyCVHM2:
         #     axes[1].set_xlim(pd.Timestamp(f'{min_year}-01-01'), pd.Timestamp(f'{max_year}-12-31'))
 
         if save_path:
-            plt.savefig(os.path.join(save_path, f'{well_nest_name}_simulated.png'))
+            save_fig_png_pdf(plt.gcf(), os.path.join(save_path, f'{well_nest_name}_simulated'))
 
         if axes is None:
             # Adjust layout
@@ -2190,7 +2243,6 @@ class ClassySVSim:
         # If column names are repeated, drop the second occurrence
         # This can happen if two well perfs best match with the same model layer
         head_m = head_m.loc[:, ~head_m.columns.duplicated()]
-        custom_colors = ['#003a6d', '#33b1ff','#fa4d56', '#750e13',  'purple', 'k']
         if axes is None:
             # Create figure with two subplots
             fig, axes = plt.subplots(1, 2, figsize=(18, 6))
@@ -2202,13 +2254,13 @@ class ClassySVSim:
             show_save_plot = False
 
         # Plot head
-        head_m.plot(ax=axes[0], legend=True, color=custom_colors)
+        plot_well_nest_lines(head_m, axes[0])
         axes[0].set_title('SVSim Simulated Head')
         axes[0].set_ylabel('Simulated Head (m AMSL)')
         axes[0].legend(title='Layer Number & Midpoint', fontsize=10)
 
         # Plot VG
-        VG.plot(ax=axes[1], legend=True, color=custom_colors)
+        plot_well_nest_lines(VG, axes[1])
         axes[1].set_title('SVSim Simulated Vertical Gradient')
         axes[1].set_ylabel('Simulated VG')
         axes[1].legend(title='VG Depth Range (Layer Numbers & Midpoints)', fontsize=10)
@@ -2228,7 +2280,7 @@ class ClassySVSim:
             plt.tight_layout() # Adjust layout
                 
             if save_path:
-                plt.savefig(os.path.join(save_path, f'{well_nest_name}_SVSim.png'))
+                save_fig_png_pdf(plt.gcf(), os.path.join(save_path, f'{well_nest_name}_SVSim'))
                 plt.close()
             else:
                 plt.show()
@@ -2852,20 +2904,19 @@ class ClassyC2VSim:
         # If column names are repeated, drop the second occurrence
         # This can happen if two well perfs best match with the same model layer
         head_m = head_m.loc[:, ~head_m.columns.duplicated()]
-        custom_colors = ['#003a6d', '#33b1ff','#fa4d56', '#750e13',  'purple', 'k']
         if axes is None:
             # Create figure with two subplots
             fig, axes = plt.subplots(1, 2, figsize=(18, 6))
             fig.suptitle(f'{well_nest_name} - C2VSim Simulated Data (Head Extraction Method: {head_extract_method})', fontsize=16)
 
         # Plot head
-        head_m.plot(ax=axes[0], legend=True, color=custom_colors)
+        plot_well_nest_lines(head_m, axes[0])
         axes[0].set_title('C2VSim Simulated Head')
         axes[0].set_ylabel('Simulated Head (m AMSL)')
         axes[0].legend(title='Layer Number & Midpoint', fontsize=10)
 
         # Plot VG
-        VG.plot(ax=axes[1], legend=True, color=custom_colors)
+        plot_well_nest_lines(VG, axes[1])
         axes[1].set_title('C2VSim Simulated Vertical Gradient')
         axes[1].set_ylabel('Simulated VG')
         axes[1].legend(title='VG Depth Range (Layer Numbers & Midpoints)', fontsize=10)
@@ -2883,7 +2934,7 @@ class ClassyC2VSim:
 
         if save_path:
             plt.tight_layout()
-            plt.savefig(os.path.join(save_path, f'{well_nest_name}_C2VSim.png'))
+            save_fig_png_pdf(plt.gcf(), os.path.join(save_path, f'{well_nest_name}_C2VSim'))
 
         if axes is None:
             # Adjust layout
@@ -3369,6 +3420,24 @@ class ClassyCompare:
         VG_sim_obs_pivot_df = VG_sim_obs_pivot_df.dropna(subset=['SVSim_sim']).dropna(subset=['obs'])
         self.VG_sim_obs_pivot_df = VG_sim_obs_pivot_df
 
+    def get_freeport_sim_obs_pivot(self, csv_path=r"D:\ympasner\GSR_HelenDahlke\Freeport_11447650_obs_vs_CVHM2_C2VSim_SVSim_monthly_km3.csv"):
+        # Get the list of attribute classes (models only, no obs)
+        model_attribute_class_list = self.attribute_class_list[1:]
+
+        # Load the merged obs/sim monthly Freeport streamflow (km3/month)
+        freeport_csv_df = pd.read_csv(csv_path, parse_dates=['Date']).set_index('Date')
+
+        # Build the sim/obs pivot table, matching the column-naming convention used by VG_sim_obs_pivot_df
+        freeport_sim_obs_pivot_df = pd.DataFrame(index=freeport_csv_df.index)
+        freeport_sim_obs_pivot_df['obs'] = freeport_csv_df['Obs_km3_per_month']
+
+        for attribute_class in model_attribute_class_list:
+            model_name = attribute_class.name
+            freeport_sim_obs_pivot_df[f'{model_name}_sim'] = freeport_csv_df[f'{model_name}_km3_per_month']
+
+        # Save the Freeport sim/obs pivot table as an attribute
+        self.freeport_sim_obs_pivot_df = freeport_sim_obs_pivot_df
+
     def get_metrics_table(self, well_nest_name):
         attribute_class_list = self.attribute_class_list
         well_nest_metrics_table = {}
@@ -3574,7 +3643,7 @@ class ClassyCompare:
         fig.suptitle(f'{well_nest_name} Location')
         fig.tight_layout(rect=[0, 0, 1, 0.96])  # Reduce white space, preserve title
         if save_path:
-            plt.savefig(os.path.join(save_path, f'{well_nest_name}_Location.png'))
+            save_fig_png_pdf(plt.gcf(), os.path.join(save_path, f'{well_nest_name}_Location'))
             plt.close()
         else:
             plt.show()
@@ -3628,13 +3697,17 @@ class ClassyCompare:
         fig.subplots_adjust(right=0.9)
         plt.tight_layout()
         if save_path:
-            plt.savefig(os.path.join(save_path, f'{well_nest_name}_head_VG.png'))
+            save_fig_png_pdf(plt.gcf(), os.path.join(save_path, f'{well_nest_name}_head_VG'))
         plt.show()
 
-    def plot_head_VGs_obs_and_sim(self, well_nest_name, max_plot_date=None, save_path=None, show_fig=True, fig_fmt='png'):
+    def plot_head_VGs_obs_and_sim(self, well_nest_name, max_plot_date=None, save_path=None, show_fig=True, fig_fmt='png', save_formats=None):
         """
         Plots observed and simulated head and VG monthly timeseries at a given well nest.
         Skips plotting and raises ValueError if any model has no data for the well nest.
+
+        save_formats: optional explicit tuple of extensions (e.g. ('png',)) to save exactly
+        those formats instead of the default png+pdf (used e.g. by the docx report, which
+        only needs png for its embedded temp figures).
         """
         import matplotlib.pyplot as plt
 
@@ -3681,6 +3754,10 @@ class ClassyCompare:
             ax.yaxis.set_ticks_position('right')
             ax.yaxis.set_label_position('right')
             ax.tick_params(axis='y', labelleft=False, labelright=True)
+            # Each row's own plotting call already set a ylabel (e.g. 'VG' or
+            # 'Simulated VG'); clear it so it doesn't overlap the shared
+            # right-side annotation below.
+            ax.set_ylabel('')
             ax.annotate('VG (unitless)', xy=(1.09, 0.5), xycoords='axes fraction',
                         rotation=270, size='medium', ha='center', va='center')
 
@@ -3700,11 +3777,16 @@ class ClassyCompare:
             ax.set_xlim(left=min_plot_date - pd.DateOffset(months=1),
                         right=max_plot_date + pd.DateOffset(months=1))
 
-        fig.subplots_adjust(right=0.9)
-        plt.tight_layout()
+        # A single tight_layout(rect=...) call reserves the right margin for the
+        # VG annotation; a separate subplots_adjust(right=...) call before/after
+        # tight_layout() fights with it and produces inconsistent spacing.
+        plt.tight_layout(rect=[0, 0, 0.9, 1])
 
         if save_path:
-            plt.savefig(os.path.join(save_path, f'{well_nest_name}_head_VG.{fig_fmt}'))
+            if save_formats is not None:
+                save_figure_agu(plt.gcf(), os.path.join(save_path, f'{well_nest_name}_head_VG'), formats=save_formats)
+            else:
+                save_fig_png_pdf(plt.gcf(), os.path.join(save_path, f'{well_nest_name}_head_VG'), extra_fmt=fig_fmt)
         if show_fig:
             plt.show()
         else:
@@ -3784,7 +3866,7 @@ class ClassyCompare:
         
         plt.tight_layout(rect=[0, 0, 1, 0.95])
         if save_path:
-            plt.savefig(os.path.join(save_path, 'head_scatter_plot.png'))
+            save_fig_png_pdf(plt.gcf(), os.path.join(save_path, 'head_scatter_plot'))
         plt.show()
 
     def plot_sim_obs_VG_scatter(self, save_path=None, axs=None):
@@ -3821,7 +3903,7 @@ class ClassyCompare:
 
         if save_path:
             plt.tight_layout()
-            plt.savefig(f'{save_path}\\VG_scatter_plot.png')
+            save_fig_png_pdf(plt.gcf(), f'{save_path}\\VG_scatter_plot')
 
         if axs is None:
             plt.tight_layout()
@@ -3865,7 +3947,7 @@ class ClassyCompare:
 
         if save_path:
             plt.tight_layout()
-            plt.savefig(f'{save_path}\\VG_histograms.png')
+            save_fig_png_pdf(plt.gcf(), f'{save_path}\\VG_histograms')
 
         if axs is None:
             plt.tight_layout()
@@ -3967,18 +4049,19 @@ class ClassyCompare:
 
         # Save if desired
         if save_path:
-            plt.savefig(f'{save_path}\\VG_scatter_and_hist.png', dpi=300)
+            save_fig_png_pdf(plt.gcf(), f'{save_path}\\VG_scatter_and_hist')
 
         # Show
         plt.show()
 
     def plot_combined_head_VG_scatter_and_hist(self, save_path=None, fig_fmt='pdf'):
         """
-        Creates a combined figure with three rows (one column per simulation model):
-        - Top row: Scatter plots of Observed vs. Simulated head, with shallow (blue) and deep (red)
+        Creates a combined figure with four rows (one column per simulation model):
+        - Row 1: Scatter plots of Observed vs. Simulated head, with shallow (blue) and deep (red)
             plotted on the same axis.
-        - Middle row: Scatter plots of Observed vs. Simulated VG.
-        - Bottom row: Histograms of Observed and Simulated VG.
+        - Row 2: Scatter plots of Observed vs. Simulated VG.
+        - Row 3: Histograms of Observed and Simulated VG.
+        - Row 4: Scatter plots of Observed vs. Simulated Freeport streamflow.
         Subplots are labeled sequentially (a), (b), (c), ... across rows.
         """
 
@@ -3997,12 +4080,18 @@ class ClassyCompare:
         except AttributeError:
             raise AttributeError("VG_sim_obs_pivot_df not found. Please create it before plotting.")
 
+        # Ensure that the Freeport streamflow pivot table exists.
+        try:
+            freeport_df = self.freeport_sim_obs_pivot_df
+        except AttributeError:
+            raise AttributeError("freeport_sim_obs_pivot_df not found. Please create it before plotting.")
+
         # Get simulation model list (assumes same models exist in both pivot tables)
         model_name_list = [col for col in VG_df.columns if col != 'obs']
         n_models = len(model_name_list)
 
-        # Create a figure with 3 rows and n_models columns
-        fig, axs = plt.subplots(nrows=3, ncols=n_models, figsize=(5 * n_models, 18))
+        # Create a figure with 4 rows and n_models columns
+        fig, axs = plt.subplots(nrows=4, ncols=n_models, figsize=(5 * n_models, 24))
         # fig.suptitle('Head and VG Scatter Plots and Histograms', fontsize=24)
 
         # --- Row 1: head Scatter Plots (Shallow and Deep) ---
@@ -4144,10 +4233,58 @@ class ClassyCompare:
         # Turn off the ylabel for the other histograms
         for j in range(1, n_models):
             axs[2, j].set_ylabel('')
-        
+
+        # --- Row 4: Freeport Streamflow Scatter Plots ---
+        for i, model in enumerate(model_name_list):
+            ax = axs[3, i]
+            # Label subplot: continue lettering (row 3 letters start at 3*n_models)
+            letter = chr(97 + 3 * n_models + i)
+            ax.set_title(f"({letter}) {model.split('_')[0]} Freeport Streamflow", fontsize=20, loc='left')
+
+            # Plot Freeport streamflow scatter using the Freeport pivot table
+            ax.scatter(freeport_df['obs'], freeport_df[model], color='purple', alpha=0.5,
+                    s=15, label='Monthly streamflow')
+
+            # Axis labels and grid
+            ax.set_xlabel('Observed Streamflow (km$^3$/month)', fontsize=14)
+            ax.set_ylabel('Simulated Streamflow (km$^3$/month)' if i == 0 else '', fontsize=14)
+            ax.grid(True)
+
+            # Add 1:1 line based on the combined range of observed and simulated values
+            min_val = min(freeport_df['obs'].min(), freeport_df[model].min())
+            max_val = max(freeport_df['obs'].max(), freeport_df[model].max())
+            ax.plot([min_val, max_val], [min_val, max_val], color='black', linestyle='--',
+                    label='1:1 line')
+
+            # if model.split('_')[0] == 'CVHM2':
+            # # Hard-wired annotation for CVHM2 (overrides the data-derived stats)
+            # corr_str, slope_str, intercept_str = '0.9', '1.3', '-0.28'
+            # else:
+            # Compute Pearson correlation
+            corr_freeport = freeport_df['obs'].corr(freeport_df[model])
+
+            # Compute the slope & intercept for the regression line
+            slope_freeport, intercept_freeport = np.polyfit(freeport_df['obs'].astype('float'),
+                                                            freeport_df[model].astype('float'), 1)
+
+            corr_str = format_sigfig(corr_freeport)
+            slope_str = format_sigfig(slope_freeport)
+            intercept_str = format_sigfig(intercept_freeport)
+
+            # Annotate the correlation, slope, and intercept
+            ax.annotate('Pearson $r$: ' + f'{corr_str}\n'
+                                        f'Slope: {slope_str}\n'
+                                        f'Intercept: {intercept_str} km$^3$/mo',
+                        xy=(0.95, 0.01), xycoords='axes fraction',
+                        fontsize=12, ha='right', va='bottom')
+
+            # Add legend on the C2VSim subplot, upper left
+            if i == 1:
+                ax.legend(loc='upper left', fontsize=12)
+
         plt.tight_layout(rect=[0, 0, 1, 0.96])
         if save_path:
-            plt.savefig(os.path.join(save_path, f'combined_head_VG_scatter_and_hist.{fig_fmt}'), dpi=300)
+            save_fig_png_pdf(plt.gcf(), os.path.join(save_path, 'combined_head_VG_scatter_and_hist'), extra_fmt=fig_fmt)
         plt.show()
         
     def plot_sim_obs_VG_timeseries(self, save_path=None, axs=None, fig_fmt='png'):
@@ -4182,7 +4319,7 @@ class ClassyCompare:
         axs[0].set_ylabel('VG', fontsize=16)
         if save_path:
             plt.tight_layout()
-            plt.savefig(f'{save_path}\\VG_timeseries.{fig_fmt}')
+            save_fig_png_pdf(plt.gcf(), f'{save_path}\\VG_timeseries', extra_fmt=fig_fmt)
         
         if axs is None:
             plt.tight_layout()
@@ -4276,31 +4413,42 @@ class ClassyCompare:
         model_names = sorted(set(error_df['Model']).union(set(corr_sim_obs_df['Model']),
                                                         set(variance_df['Model']),
                                                         set(internal_corr_df['Model'])))
-        palette = sns.color_palette("husl", n_colors=len(model_names))
+        palette = sns.color_palette("colorblind", n_colors=len(model_names))
         model_palette = dict(zip(model_names, palette))
+        hatch_dict = {m: BOXPLOT_HATCH_CYCLE[i % len(BOXPLOT_HATCH_CYCLE)] for i, m in enumerate(model_names)}
 
         # 1. Error metrics (horizontal)
-        sns.boxplot(data=error_df, y='Metric', x='Value', hue='Model', orient='h', palette=model_palette, showfliers=False, ax=axes[0], legend=False, whis=[10, 90])
+        sns.boxplot(data=error_df, y='Metric', x='Value', hue='Model', orient='h', palette=model_palette, saturation=1, showfliers=False, ax=axes[0], legend=False, whis=[10, 90])
+        style_boxplot_hue_patches(axes[0], model_palette, hatch_dict)
         axes[0].set_title('Mean Error (Simulated - Observed)')
         axes[0].set_xlabel('Mean Error (m)')
         axes[0].set_ylabel('')
 
         # 2. Sim vs Obs correlation (horizontal)
-        sns.boxplot(data=corr_sim_obs_df, y='Metric', x='Value', hue='Model', orient='h', palette=model_palette, showfliers=False, ax=axes[1], whis=[10, 90])
+        sns.boxplot(data=corr_sim_obs_df, y='Metric', x='Value', hue='Model', orient='h', palette=model_palette, saturation=1, showfliers=False, ax=axes[1], whis=[10, 90])
+        style_boxplot_hue_patches(axes[1], model_palette, hatch_dict)
         axes[1].set_title('Correlation Between Simulated & Observed Timeseries Data')
         axes[1].set_xlabel('Correlation Coefficient ($r$)')
         axes[1].set_ylabel('')
-        axes[1].legend(loc='best')
+        _, _labels = axes[1].get_legend_handles_labels()
+        axes[1].legend(handles=[Patch(facecolor=model_palette[lbl], hatch=hatch_dict[lbl],
+                                       edgecolor='black', label=lbl) for lbl in _labels],
+                        labels=_labels, loc='best')
 
         # 3. Variance metrics (horizontal, including Observed)
-        sns.boxplot(data=variance_df, y='Metric', x='Value', hue='Model', orient='h', palette=model_palette, showfliers=False, ax=axes[2], whis=[10, 90])
+        sns.boxplot(data=variance_df, y='Metric', x='Value', hue='Model', orient='h', palette=model_palette, saturation=1, showfliers=False, ax=axes[2], whis=[10, 90])
+        style_boxplot_hue_patches(axes[2], model_palette, hatch_dict)
         axes[2].set_title('Minimum & Maximum Top-to-Bottom VGs (Observed & Simulated)')
         axes[2].set_xlabel('VG')
         axes[2].set_ylabel('')
-        axes[2].legend(loc='best', ncols=2)
+        _, _labels = axes[2].get_legend_handles_labels()
+        axes[2].legend(handles=[Patch(facecolor=model_palette[lbl], hatch=hatch_dict[lbl],
+                                       edgecolor='black', label=lbl) for lbl in _labels],
+                        labels=_labels, loc='best', ncols=2)
 
         # 4. Internal correlations (horizontal, including Observed)
-        sns.boxplot(data=internal_corr_df, y='Metric', x='Value', hue='Model', orient='h', palette=model_palette, showfliers=False, ax=axes[3], legend=False, whis=[10, 90])
+        sns.boxplot(data=internal_corr_df, y='Metric', x='Value', hue='Model', orient='h', palette=model_palette, saturation=1, showfliers=False, ax=axes[3], legend=False, whis=[10, 90])
+        style_boxplot_hue_patches(axes[3], model_palette, hatch_dict)
         axes[3].set_title('Variance of Shallow & Deep Head Timeseries (Observed & Simulated)')
         axes[3].set_xlabel('Variance ($m^2$)')
         # axes[3].set_title('Internal Correlations: Shallow to Deep & Minimum Pairwise VG (Observed & Simulated)')
@@ -4327,9 +4475,9 @@ class ClassyCompare:
             ax.text(-0.01, 1.05, subplot_labels[idx], transform=ax.transAxes,
                     fontsize=14, fontweight='bold', va='top', ha='right')
 
-        plt.tight_layout()
+        plt.tight_layout(h_pad=3)
         if save_path:
-            plt.savefig(f'{save_path}\\metric_boxplots.png')
+            save_fig_png_pdf(plt.gcf(), f'{save_path}\\metric_boxplots')
         plt.show()
 
     def plot_observed_boxplots(self, save_path=None):
@@ -4464,7 +4612,7 @@ class ClassyCompare:
             axes_row.grid()
         plt.tight_layout()
         if save_path:
-            plt.savefig(f'{save_path}\\observed_boxplots.png')
+            save_fig_png_pdf(plt.gcf(), f'{save_path}\\observed_boxplots')
         plt.show()
 
     def plot_metric_maps(self, save_path=None, fig_fmt='pdf'):
@@ -4581,7 +4729,7 @@ class ClassyCompare:
             'num_perfs': [3, 4, 5, 6],
             'avg_perf_length_m': [2, 3, 4, 5, 10, 20, 30, 60],
             'earliest_date_year': [1990, 1995, 2000, 2005, 2010, 2015, 2020],
-            'mean_shallow_head_m': [-3, 0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 120, 130],
+            'mean_shallow_head_m': [-3, 0, 25, 50, 75, 100, 130],
             'mean_deep_head_m': [-10, -5, 0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 120, 130],
             'var_shallow_head_m2': [0.1, 1, 5, 10, 50, 100, 140],
             'var_deep_head_m2': [0.1, 1, 5, 10, 50, 100, 140],
@@ -4616,17 +4764,17 @@ class ClassyCompare:
                     }
         
         cmap_dict = {
-            'time_of_record_years': 'jet',
-            'top_perf_mid_ele_m': 'jet',
-            'bottom_perf_mid_ele_m': 'jet',
-            'num_perfs': 'jet',
-            'avg_perf_length_m': 'jet',
-            'earliest_date_year': 'jet',
-            'mean_shallow_head_m': 'jet',
-            'mean_deep_head_m': 'jet',
+            'time_of_record_years': 'viridis',
+            'top_perf_mid_ele_m': 'viridis',
+            'bottom_perf_mid_ele_m': 'viridis',
+            'num_perfs': 'viridis',
+            'avg_perf_length_m': 'viridis',
+            'earliest_date_year': 'viridis',
+            'mean_shallow_head_m': 'viridis',
+            'mean_deep_head_m': 'viridis',
             'mean_top_bot_VG': 'RdBu_r',
-            'var_shallow_head_m2': 'jet',
-            'var_deep_head_m2': 'jet',
+            'var_shallow_head_m2': 'viridis',
+            'var_deep_head_m2': 'viridis',
             'corr_shallow_deep_head': 'RdBu_r',
             'min_pairwise_corr': 'RdBu_r',
             'mean_error_shallow_head_m': 'RdBu_r',
@@ -4641,7 +4789,7 @@ class ClassyCompare:
             'max_all_VG': 'RdBu_r',
             'VG_all_data_10th': 'RdBu_r',
             'VG_all_data_90th': 'RdBu_r',
-            'range_top_bot_VG': 'jet',
+            'range_top_bot_VG': 'viridis',
             'wet_to_dry_diff_shallow': 'RdBu_r',
             'wet_to_dry_diff_deep': 'RdBu_r'
         }
@@ -4706,15 +4854,46 @@ class ClassyCompare:
                     ax = axs.flatten()[i]
 
                     # Plot the metric data
-                    im = metrics_gdf.plot(
-                        column=metric,
-                        ax=ax,
-                        cmap=discrete_cmap,
-                        legend=False,
-                        zorder=10,
-                        norm=norm,
-                        markersize=25
-                    )
+                    # For signed VG metrics, split by sign so +/- survive greyscale printing
+                    # and colorblind viewing (RdBu_r color is retained, but shape now
+                    # carries sign as a redundant encoding).
+                    sign_marker_metrics = {'mean_top_bot_VG', 'VG_all_data_10th', 'VG_all_data_90th'}
+                    if metric in sign_marker_metrics:
+                        # Values within the near-zero bin (matches the bins_dict -0.001/0.001
+                        # edge) get a neutral circle rather than a triangle, since they're
+                        # neither meaningfully positive nor negative.
+                        neutral_mask = metrics_gdf[metric].abs() <= 0.001
+                        pos_gdf = metrics_gdf[~neutral_mask & (metrics_gdf[metric] > 0)]
+                        neg_gdf = metrics_gdf[~neutral_mask & (metrics_gdf[metric] < 0)]
+                        neutral_gdf = metrics_gdf[neutral_mask]
+                        if not pos_gdf.empty:
+                            pos_gdf.plot(column=metric, ax=ax, cmap=discrete_cmap, norm=norm,
+                                        legend=False, zorder=10, markersize=45, marker='v',
+                                        edgecolor='black', linewidth=0.4)
+                        if not neg_gdf.empty:
+                            neg_gdf.plot(column=metric, ax=ax, cmap=discrete_cmap, norm=norm,
+                                        legend=False, zorder=10, markersize=45, marker='^',
+                                        edgecolor='black', linewidth=0.4)
+                        if not neutral_gdf.empty:
+                            neutral_gdf.plot(column=metric, ax=ax, cmap=discrete_cmap, norm=norm,
+                                        legend=False, zorder=10, markersize=35, marker='o',
+                                        edgecolor='black', linewidth=0.4)
+                        # Only annotate the bottom-right panel (last metric in this row),
+                        # since the marker legend applies to all three VG panels equally.
+                        if metric == 'VG_all_data_90th':
+                            ax.annotate('▼ > 0.001\n● |VG| ≤ 0.001\n▲ < -0.001',
+                                        xy=(0.05, 0.06), xycoords='axes fraction', fontsize=8,
+                                        ha='left', va='bottom', multialignment='left')
+                    else:
+                        metrics_gdf.plot(
+                            column=metric,
+                            ax=ax,
+                            cmap=discrete_cmap,
+                            legend=False,
+                            zorder=10,
+                            norm=norm,
+                            markersize=25
+                        )
 
                     # annotate min and max values in the upper right
                     min_metric_val = metrics_gdf[metric].min()
@@ -4797,7 +4976,7 @@ class ClassyCompare:
 
                 # Save the plot if a save path is provided
                 if save_path:
-                    plt.savefig(f'{save_path}\\{class_att.name}_well_nest_metrics_map_{plot_title}.{fig_fmt}')
+                    save_fig_png_pdf(fig, f'{save_path}\\{class_att.name}_well_nest_metrics_map_{plot_title}', extra_fmt=fig_fmt)
                 plt.show()
 
     def plot_water_table_vg_node_maps(self, date_plot='2015_09', save_path=None, fig_fmt='pdf'):
@@ -4811,7 +4990,7 @@ class ClassyCompare:
         # Set up color binning for water table plots
         # -------------------------------
         water_table_bins = [-13, 0, 25, 50, 75, 100, 125, 150, 520]
-        WT_cmap = plt.get_cmap('jet', len(water_table_bins) - 1)
+        WT_cmap = plt.get_cmap('viridis', len(water_table_bins) - 1)
         WT_norm = colors.BoundaryNorm(boundaries=water_table_bins, ncolors=len(water_table_bins)-1)
 
         # -------------------------------
@@ -5034,11 +5213,11 @@ class ClassyCompare:
         # -------------------------------
         labels = ['(a)', '(b)', '(c)', '(d)', '(e)', '(f)']
         for ax, lab in zip(axes.flatten(), labels):
-            ax.annotate(lab, (0.01, 1.01), xycoords='axes fraction', ha='left', fontsize=12)
+            ax.annotate(lab, (0.0, 1.01), xycoords='axes fraction', ha='left', fontsize=12)
 
         plt.tight_layout(rect=[0, 0, 0.9, 1])  # adjust the right margin for the added colorbars
         if save_path:
-            plt.savefig(f'{save_path}\\water_table_vg_node_maps.{fig_fmt}')
+            save_fig_png_pdf(fig, f'{save_path}\\water_table_vg_node_maps', extra_fmt=fig_fmt)
         plt.show()
 
     def plot_effective_K_aniso_maps(self, save_fig_path=None, cmap = 'inferno'):
@@ -5257,7 +5436,7 @@ class ClassyCompare:
 
         # plt.tight_layout()
         if save_fig_path is not None:
-            plt.savefig(f'{save_fig_path}\\Kh_Kv_anisotropy_maps.png', dpi=300)
+            save_fig_png_pdf(plt.gcf(), f'{save_fig_path}\\Kh_Kv_anisotropy_maps')
         plt.show()
 
     def plot_all_param_hists(self, save_fig_path=None):
@@ -5371,7 +5550,7 @@ class ClassyCompare:
         plt.tight_layout()
 
         if save_fig_path:
-            plt.savefig(f'{save_fig_path}/Aquifer_Properties_Histograms_SacValley_Cleaned.png', dpi=300)
+            save_fig_png_pdf(plt.gcf(), f'{save_fig_path}/Aquifer_Properties_Histograms_SacValley_Cleaned')
 
         plt.show()
 
@@ -5385,7 +5564,7 @@ class ClassyCompare:
         well_nests = sorted(basin_wells["WELL_NEST_NAME"].unique())
 
         # Colormap
-        cmap = cm.get_cmap('tab20', len(well_nests))
+        cmap = colormaps['tab20'].resampled(len(well_nests))
         colors = {nest: mcolors.to_hex(cmap(i)) for i, nest in enumerate(well_nests)}
         
         fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 6))
@@ -5475,8 +5654,12 @@ class ClassyCompare:
                 title=f'{basin} Basin Well Nests', fontsize=8, title_fontsize=9)
 
         plt.tight_layout()
-        # Save the figure
-        plt.savefig(save_fig_path, dpi=300, bbox_inches='tight')
+        # Save the figure. save_fig_path is sometimes passed in with an image
+        # extension already attached (e.g. by create_wellnest_docx_report) and
+        # sometimes without; save_fig_png_pdf expects an extension-less base
+        # and appends its own, so strip one off first if present.
+        out_basepath = os.path.splitext(save_fig_path)[0] if os.path.splitext(save_fig_path)[1] else save_fig_path
+        save_fig_png_pdf(plt.gcf(), out_basepath)
         plt.close()
 
     def create_wellnest_docx_report(self, save_path="D:\\ympasner\\GSR_HelenDahlke\\VG_result_figures\\SI_WellNest_Report",
@@ -5570,7 +5753,7 @@ class ClassyCompare:
                                 if not os.path.exists(ts_path):
                                     # If it doesn't exist, use plot_head_VGs_obs_and_sim method to create the plot
                                     print(f"        Creating head & VG timeseries plot for {well_nest}...")
-                                    self.plot_head_VGs_obs_and_sim(well_nest, max_plot_date=pd.to_datetime('2024-09-30'), save_path=temp_fig_dir, show_fig=False)
+                                    self.plot_head_VGs_obs_and_sim(well_nest, max_plot_date=pd.to_datetime('2024-09-30'), save_path=temp_fig_dir, show_fig=False, save_formats=('png',))
                                 # doc.add_paragraph("\nHead and Vertical Gradient Timeseries:")
                                 # doc.add_picture(ts_path, width=Inches(6.5))
                                 # # Add figure caption with dynamic microsoft word caption numbering (field codes)
@@ -5714,8 +5897,8 @@ class ClassyCompare:
                 ax.set_title(f"{model_name} – {param} – Layer {lay}")
                 ax.axis('off')
 
-                fname = f"{param}_Layer{lay}.png"
-                plt.savefig(os.path.join(output_dir, model_name, fname), dpi=300)
+                fname = f"{param}_Layer{lay}"
+                save_fig_png_pdf(plt.gcf(), os.path.join(output_dir, model_name, fname))
                 plt.close()
 
         # Handle anisotropy
@@ -5752,8 +5935,8 @@ class ClassyCompare:
             ax.set_title(f"{model_name} – Anisotropy – Layer {lay}")
             ax.axis('off')
 
-            fname = f"Anisotropy_Layer{lay}.png"
-            plt.savefig(os.path.join(output_dir, model_name, fname), dpi=300)
+            fname = f"Anisotropy_Layer{lay}"
+            save_fig_png_pdf(plt.gcf(), os.path.join(output_dir, model_name, fname))
             plt.close()
 
     def plot_all_models_aquifer_params_by_layer(self, output_dir='VG_result_figures\\AquiferParameterMaps'):
